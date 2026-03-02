@@ -755,6 +755,17 @@ def should_skip_repo(repo_name: str, ignore_repos: list, ignore_prefixes: list) 
             return True
     return False
 
+
+def parse_csv_env(var_name: str) -> list[str]:
+    """
+    Parse comma-separated environment variable into a list of trimmed values.
+
+    :param var_name: Environment variable name.
+    :return: List of non-empty values.
+    """
+    value = os.getenv(var_name, '')
+    return [item.strip() for item in value.split(',') if item.strip()]
+
 async def sync():
     logging.info("SYNC")
 
@@ -798,7 +809,15 @@ async def sync():
     aad_gh_users = [user['github_username'] for user in aad_users]
     logging.info('AAD GH users: %s', aad_gh_users)
 
-    gh_users_to_delete = [user for user in gh_users if user not in aad_gh_users]
+    never_remove_users = parse_csv_env('SYNC_NEVER_REMOVE')
+    never_remove_users_lower = {u.lower() for u in never_remove_users}
+    if never_remove_users:
+        logging.info('SYNC_NEVER_REMOVE users: %s', never_remove_users)
+
+    gh_users_to_delete = [
+        user for user in gh_users
+        if user not in aad_gh_users and user.lower() not in never_remove_users_lower
+    ]
     gh_users_to_add = [user for user in aad_gh_users if user not in gh_users]
     logging.info('GH users to remove: %s', gh_users_to_delete)
     
