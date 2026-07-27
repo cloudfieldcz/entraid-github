@@ -766,6 +766,87 @@ def parse_csv_env(var_name: str) -> list[str]:
     value = os.getenv(var_name, '')
     return [item.strip() for item in value.split(',') if item.strip()]
 
+
+def parse_pim_teams(value: str | None = None) -> list[tuple[str, str]]:
+    """
+    Parse the PIM_TEAMS configuration into (aad_group_name, github_team_slug) pairs.
+
+    Format (comma-separated): 'github_pim_copilot:copilot' - the AAD group name
+    and the target GitHub team slug are always given explicitly.
+
+    :param value: Raw configuration string. Read from PIM_TEAMS when omitted.
+    :return: List of (aad_group_name, github_team_slug) tuples, team slug lowercased.
+    """
+    if value is None:
+        value = os.getenv('PIM_TEAMS', '')
+
+    mappings = []
+    seen_teams = set()
+
+    for entry in value.split(','):
+        entry = entry.strip()
+        if not entry:
+            continue
+        group_name, _, team_slug = entry.partition(':')
+        group_name = group_name.strip()
+        team_slug = team_slug.strip().lower()
+        if not group_name or not team_slug:
+            logging.warning(f'Ignoring malformed PIM_TEAMS entry "{entry}" '
+                            '- expected format "aad_group:github_team"')
+            continue
+        if team_slug in seen_teams:
+            logging.warning(f'Ignoring duplicate PIM_TEAMS entry for team "{team_slug}": "{entry}"')
+            continue
+        seen_teams.add(team_slug)
+        mappings.append((group_name, team_slug))
+
+    return mappings
+
+
+def get_pim_group_names() -> set[str]:
+    """
+    Get all Entra ID group names that are managed by the PIM syncs.
+
+    These groups are just-in-time access carriers, so the full sync must not
+    materialize them as GitHub teams of their own.
+
+    :return: Set of Entra ID group names (lowercased).
+    """
+    names = {os.getenv('PIM_OWNERS_GROUP', 'github_pim_owners').lower()}
+    names.update(group.lower() for group, _ in parse_pim_teams())
+    return {n for n in names if n}
+
+
+def load_pim_protected_team_members() -> dict[str, set[str]]:
+    """
+    Load PIM-granted team memberships so the full sync does not revoke them.
+
+    Failure to read the state is non-fatal for the full sync, but it is logged
+    loudly: without this data the full sync would strip PIM-granted access.
+
+    :return: Mapping of team slug (lowercase) to set of GitHub logins (lowercase).
+    """
+    protected: dict[str, set[str]] = {}
+    if not parse_pim_teams():
+        return protected
+
+    db_path = os.getenv('PIM_STATE_FILE', '/data/pim_state.db')
+    db = None
+    try:
+        db = PIMStateDB(db_path)
+        db.connect()
+        for row in db.get_pim_team_members():
+            protected.setdefault(row['team_slug'].lower(), set()).add(row['github_login'].lower())
+    except Exception as e:
+        logging.error(f'Could not read PIM team state from {db_path}: {e} - '
+                      'PIM-granted team members may be removed by this sync')
+    finally:
+        if db:
+            db.close()
+
+    return protected
+
+
 async def sync():
     logging.info("SYNC")
 
@@ -852,6 +933,22 @@ async def sync():
         return error_log
     logging.info('AAD GH groups: %s', aad_gh_groups)
 
+    # PIM groups carry just-in-time access and are handled by the PIM syncs -
+    # do not materialize them as GitHub teams of their own.
+    if os.getenv('SYNC_IGNORE_PIM_GROUPS', 'true').lower() == 'true':
+        pim_group_names = get_pim_group_names()
+        skipped = [g['display_name'] for g in aad_gh_groups
+                   if (g['display_name'] or '').lower() in pim_group_names]
+        if skipped:
+            logging.info('Skipping PIM-managed AAD groups: %s', skipped)
+        aad_gh_groups = [g for g in aad_gh_groups
+                         if (g['display_name'] or '').lower() not in pim_group_names]
+
+    # Team members granted through PIM must survive the full sync
+    pim_protected = load_pim_protected_team_members()
+    if pim_protected:
+        logging.info('PIM-protected team members: %s', {k: sorted(v) for k, v in pim_protected.items()})
+
     for tmp_group in aad_gh_groups:
         group_id = tmp_group['id']
         # aad group members
@@ -879,8 +976,16 @@ async def sync():
                     gh.add_user_to_team(gh_team_slug, user)
                 except Exception as e:
                     error_log.append(f'Error adding user {user} to GH team {gh_team_slug}: {e}')
-            # users to remove
-            users_to_remove = [user for user in gh_team_members if user not in aad_gh_group_members]
+            # users to remove (PIM-granted members are owned by the PIM teams sync)
+            protected_members = pim_protected.get(gh_team_slug.lower(), set())
+            users_to_remove = [
+                user for user in gh_team_members
+                if user not in aad_gh_group_members and user.lower() not in protected_members
+            ]
+            kept = [user for user in gh_team_members
+                    if user not in aad_gh_group_members and user.lower() in protected_members]
+            if kept:
+                logging.info(f'Keeping PIM-granted members of GH team {gh_team_slug}: %s', kept)
             logging.info(f'Users to remove from GH team {gh_team_slug}: %s', users_to_remove)
             # remove users from team
             for user in users_to_remove:
@@ -982,6 +1087,55 @@ def notify_user(email: str, action: str, display_name: str, org_name: str):
 
     try:
         logging.info(f'Sending {action} notification to {email}')
+        response = requests.post(url, json=data, timeout=10)
+        if response.status_code not in [200, 201, 202]:
+            logging.warning(f'Failed to send notification email: {response.status_code} - {response.text}')
+    except Exception as e:
+        # Don't fail the sync if email notification fails
+        logging.warning(f'Error sending notification email to {email}: {e}')
+
+def notify_team_change(email: str, action: str, display_name: str, org_name: str, team_slug: str):
+    """
+    Send email notification to user about a PIM team membership change.
+
+    :param email: User's email address.
+    :param action: 'added' or 'removed'.
+    :param display_name: User's display name.
+    :param org_name: GitHub organization name.
+    :param team_slug: Slug of the GitHub team.
+    """
+    if os.getenv('PIM_NOTIFY_USERS', 'true').lower() != 'true':
+        return
+
+    url = os.getenv('ALERT_EMAIL_URL')
+    if not url:
+        logging.warning('PIM_NOTIFY_USERS is enabled but ALERT_EMAIL_URL is not set')
+        return
+
+    if action == 'added':
+        subject = f'GitHub Team Access Granted: {team_slug}'
+        body = f'''<h3>GitHub Team Access Granted</h3>
+<p>Hi {display_name},</p>
+<p>You have been added to the team <strong>{team_slug}</strong> in the GitHub organization <strong>{org_name}</strong>.</p>
+<p>This access was activated through Entra ID PIM.</p>
+<p><strong>Remember:</strong> This access will be automatically revoked when your PIM session expires.</p>
+'''
+    else:  # removed
+        subject = f'GitHub Team Access Revoked: {team_slug}'
+        body = f'''<h3>GitHub Team Access Revoked</h3>
+<p>Hi {display_name},</p>
+<p>You have been removed from the team <strong>{team_slug}</strong> in the GitHub organization <strong>{org_name}</strong>.</p>
+<p>If you need this access again, please activate it through Entra ID PIM.</p>
+'''
+
+    data = {
+        "recipient": email,
+        "subject": subject,
+        "body": body
+    }
+
+    try:
+        logging.info(f'Sending team {action} notification to {email}')
         response = requests.post(url, json=data, timeout=10)
         if response.status_code not in [200, 201, 202]:
             logging.warning(f'Failed to send notification email: {response.status_code} - {response.text}')
@@ -1161,6 +1315,188 @@ async def sync_pim_owners():
 
     return error_log
 
+async def sync_pim_teams():
+    """
+    Fast synchronization of PIM-based GitHub team membership.
+
+    Each Entra ID PIM group configured in PIM_TEAMS is mapped to a GitHub team
+    (primarily used for ad-hoc access to the "copilot" team). Uses the same
+    stateful approach as the owner sync: only members that we added are removed,
+    so permanent team members (e.g. granted through the full sync) are never
+    touched.
+    """
+    logging.info("PIM TEAMS SYNC")
+
+    pim_teams = parse_pim_teams()
+    if not pim_teams:
+        logging.info('PIM_TEAMS is not configured - nothing to do')
+        return []
+
+    db_path = os.getenv('PIM_STATE_FILE', '/data/pim_state.db')
+    org_name = os.getenv('GITHUB_ORG')
+    allow_empty = os.getenv('PIM_TEAMS_ALLOW_EMPTY_GROUP', 'true').lower() == 'true'
+    never_remove = {u.lower() for u in parse_csv_env('PIM_TEAMS_NEVER_REMOVE')}
+
+    error_log = []
+
+    # Initialize database
+    try:
+        db = PIMStateDB(db_path)
+        db.connect()
+    except Exception as e:
+        error_msg = f'CRITICAL: PIM state database unavailable - {e}'
+        logging.critical(error_msg)
+        error_log.append(error_msg)
+        send_alert_email('PIM state database error - manual intervention required')
+        return error_log
+
+    try:
+        token_manager = GitHubAppTokenManager(
+            app_id=os.getenv('GITHUB_APP_ID'),
+            installation_id=os.getenv('GITHUB_APP_INSTALLATION_ID'),
+            private_key=os.getenv('GITHUB_APP_PRIVATE_KEY')
+        )
+        gh = GitHubOrgManager(token_manager, org_name)
+        aad = AzureADGroupMembers(
+            tenant_id=os.getenv('AZURE_TENANT_ID'),
+            client_id=os.getenv('AZURE_CLIENT_ID'),
+            client_secret=os.getenv('AZURE_CLIENT_SECRET'),
+        )
+
+        # Warn about teams still tracked in the DB but no longer configured -
+        # their members are left untouched to avoid surprise revocations.
+        configured_slugs = {slug for _, slug in pim_teams}
+        for stale_slug in db.get_pim_managed_teams():
+            if stale_slug not in configured_slugs:
+                logging.warning(
+                    f'Team {stale_slug} has PIM-tracked members but is no longer in PIM_TEAMS '
+                    '- leaving membership untouched'
+                )
+
+        try:
+            gh_teams_lower = {team.lower() for team in gh.list_teams()}
+        except Exception as e:
+            error_msg = f'Error listing GitHub teams: {e}'
+            logging.error(error_msg)
+            error_log.append(error_msg)
+            return error_log
+
+        for group_name, team_slug in pim_teams:
+            total_added = 0
+            total_removed = 0
+            try:
+                # 1. Get members of the Entra ID PIM group
+                pim_members = await aad.get_group_members(group_name)
+                if pim_members is None:
+                    error_msg = f'Entra ID group "{group_name}" not found - check PIM_TEAMS configuration'
+                    logging.error(error_msg)
+                    error_log.append(error_msg)
+                    continue
+
+                logging.info(f'PIM group {group_name} has {len(pim_members)} members (team: {team_slug})')
+
+                if len(pim_members) == 0 and not allow_empty:
+                    error_msg = (f'PIM group {group_name} returned 0 members - treating as API error '
+                                 '(set PIM_TEAMS_ALLOW_EMPTY_GROUP=true to allow)')
+                    logging.error(error_msg)
+                    error_log.append(error_msg)
+                    continue
+
+                pim_logins = {m['github_username'].lower() for m in pim_members if m.get('github_username')}
+
+                # 2. Make sure the target team exists
+                if team_slug not in gh_teams_lower:
+                    logging.info(f'GH team {team_slug} does not exist, creating it...')
+                    gh.create_team(team_slug)
+                    gh_teams_lower.add(team_slug)
+
+                # 3. Current state: actual team membership + what we track as PIM-granted
+                gh_team_members = gh.get_team_members(team_slug)
+                gh_team_members_lower = {m.lower() for m in gh_team_members}
+                tracked = db.get_pim_team_members(team_slug)
+                logging.debug(f'GH team {team_slug} members: {gh_team_members}, '
+                              f'PIM-tracked: {[t["github_login"] for t in tracked]}')
+
+                # 4. Add members from PIM that are not in the team yet.
+                #    Members already in the team keep their existing (permanent)
+                #    membership and are deliberately not tracked by us.
+                for member in pim_members:
+                    login = member.get('github_username')
+                    if not login:
+                        logging.warning(f'User {member.get("display_name")} in PIM group {group_name} '
+                                        'has no GitHub username set - skipping')
+                        continue
+                    if login.lower() in gh_team_members_lower:
+                        continue
+                    try:
+                        if not gh.is_org_member(login):
+                            logging.warning(f'User {login} is in PIM group {group_name} but not in '
+                                            'GitHub org - skipping')
+                            continue
+
+                        gh.add_user_to_team(team_slug, login)
+                        gh_team_members_lower.add(login.lower())
+                        db.save_pim_team_member(
+                            github_login=login,
+                            team_slug=team_slug,
+                            entra_id=member['id'],
+                            email=member.get('email', ''),
+                            display_name=member.get('display_name', '')
+                        )
+                        total_added += 1
+                        logging.info(f'AUDIT: action=team_added user={login} team={team_slug} '
+                                     f'entra_id={member["id"]} trigger=pim_teams_sync')
+
+                        if member.get('email'):
+                            notify_team_change(member['email'], 'added',
+                                               member.get('display_name', login), org_name, team_slug)
+                    except Exception as e:
+                        error_msg = f'Error adding user {login} to GH team {team_slug}: {e}'
+                        logging.error(error_msg)
+                        error_log.append(error_msg)
+
+                # 5. Remove members WE added that are no longer in the PIM group
+                for user in tracked:
+                    login = user['github_login']
+                    if login.lower() in pim_logins:
+                        continue
+                    if login.lower() in never_remove:
+                        logging.warning(f'Skipping removal of {login} from team {team_slug} '
+                                        '- in PIM_TEAMS_NEVER_REMOVE whitelist')
+                        continue
+                    try:
+                        if login.lower() in gh_team_members_lower:
+                            gh.remove_user_from_team(team_slug, login)
+                            total_removed += 1
+                            logging.info(f'AUDIT: action=team_removed user={login} team={team_slug} '
+                                         f'entra_id={user["entra_id"]} trigger=pim_teams_sync')
+                            if user.get('email'):
+                                notify_team_change(user['email'], 'removed',
+                                                   user.get('display_name', login), org_name, team_slug)
+                        else:
+                            logging.info(f'{login} is no longer a member of team {team_slug} '
+                                         '- clearing PIM tracking only')
+                        db.remove_pim_team_member(login, team_slug)
+                    except Exception as e:
+                        error_msg = f'Error removing user {login} from GH team {team_slug}: {e}'
+                        logging.error(error_msg)
+                        error_log.append(error_msg)
+
+                logging.info(f'PIM team sync for {team_slug}: added {total_added}, removed {total_removed}')
+            except Exception as e:
+                error_msg = f'Error processing PIM group {group_name} for team {team_slug}: {e}'
+                logging.error(error_msg)
+                error_log.append(error_msg)
+
+    except Exception as e:
+        error_msg = f'Unexpected error in PIM teams sync: {e}'
+        logging.error(error_msg)
+        error_log.append(error_msg)
+    finally:
+        db.close()
+
+    return error_log
+
 def send_alert_email(message: str):
     """
     Send alert email to admin.
@@ -1206,12 +1542,28 @@ def handle_sigterm(signum, frame):
 signal.signal(signal.SIGTERM, handle_sigterm)
 signal.signal(signal.SIGINT, handle_sigterm)
 
+async def run_pim_syncs(mode: str):
+    """
+    Run the PIM syncs selected by the given mode.
+
+    :param mode: 'pim-owners', 'pim-teams' or 'pim' (both).
+    :return: Combined error log.
+    """
+    err_log = []
+    if mode in ('pim-owners', 'pim'):
+        err_log.extend(await sync_pim_owners())
+    if mode in ('pim-teams', 'pim'):
+        err_log.extend(await sync_pim_teams())
+    return err_log
+
+
 async def main():
     import argparse
 
     parser = argparse.ArgumentParser(description='GitHub-Entra ID Sync Tool')
-    parser.add_argument('--mode', choices=['full', 'pim-owners'], default='full',
-                       help='Sync mode: full (default) or pim-owners (fast PIM owner sync)')
+    parser.add_argument('--mode', choices=['full', 'pim-owners', 'pim-teams', 'pim'], default='full',
+                       help='Sync mode: full (default), pim-owners (fast PIM owner sync), '
+                            'pim-teams (fast PIM team membership sync) or pim (both PIM syncs)')
     parser.add_argument('--continuous', action='store_true',
                        help='Run continuously (for PIM mode)')
     parser.add_argument('--interval', type=int, default=30,
@@ -1219,12 +1571,12 @@ async def main():
 
     args = parser.parse_args()
 
-    if args.mode == 'pim-owners':
-        # PIM owners sync mode
+    if args.mode in ('pim-owners', 'pim-teams', 'pim'):
+        # PIM sync modes
         if args.continuous:
-            logging.info(f'Starting continuous PIM sync with {args.interval}s interval')
+            logging.info(f'Starting continuous PIM sync ({args.mode}) with {args.interval}s interval')
             while not shutdown_requested:
-                err_log = await sync_pim_owners()
+                err_log = await run_pim_syncs(args.mode)
                 if err_log:
                     logging.error(f'PIM sync completed with {len(err_log)} errors')
                     for err in err_log:
@@ -1245,7 +1597,7 @@ async def main():
             logging.info('Shutdown complete')
         else:
             # Single run
-            err_log = await sync_pim_owners()
+            err_log = await run_pim_syncs(args.mode)
             if err_log:
                 logging.error('Errors:')
                 for err in err_log:
@@ -1264,4 +1616,5 @@ async def main():
         else:
             logging.info('Sync completed successfully.')
 
-asyncio.run(main())
+if __name__ == '__main__':
+    asyncio.run(main())

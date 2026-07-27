@@ -8,11 +8,11 @@ services:
     command: python sync.py
     restart: "no"
 
-  # PIM owner sync (runs continuously with 30-second interval)
+  # PIM sync - owners + team membership (runs continuously with 30-second interval)
   pim-sync:
     build: .
     env_file: .env
-    command: python sync.py --mode pim-owners --continuous --interval 30
+    command: python sync.py --mode pim --continuous --interval 30
     restart: always
     volumes:
       - pim-data:/data

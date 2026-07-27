@@ -1,8 +1,9 @@
 """
-SQLite state management for PIM owner sync.
+SQLite state management for PIM sync.
 
-This module tracks which users we have promoted to organization owner,
-ensuring we only demote users that we promoted (stateful approach).
+This module tracks which users we have promoted to organization owner and
+which users we have added to GitHub teams, ensuring we only revoke access
+that we granted ourselves (stateful approach).
 """
 
 import sqlite3
@@ -11,7 +12,7 @@ from typing import List, Dict, Optional
 
 
 class PIMStateDB:
-    """Manages the SQLite database for tracking promoted owners."""
+    """Manages the SQLite database for tracking PIM-granted access."""
 
     def __init__(self, db_path: str):
         """
@@ -34,7 +35,7 @@ class PIMStateDB:
             raise
 
     def _init_schema(self):
-        """Create the promoted_owners table if it doesn't exist."""
+        """Create the state tables if they don't exist."""
         self.conn.execute('''
             CREATE TABLE IF NOT EXISTS promoted_owners (
                 github_login TEXT PRIMARY KEY,
@@ -42,6 +43,17 @@ class PIMStateDB:
                 email TEXT,
                 display_name TEXT,
                 promoted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        self.conn.execute('''
+            CREATE TABLE IF NOT EXISTS pim_team_members (
+                github_login TEXT,
+                team_slug TEXT,
+                entra_id TEXT,
+                email TEXT,
+                display_name TEXT,
+                added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (github_login, team_slug)
             )
         ''')
         self.conn.commit()
@@ -130,6 +142,80 @@ class PIMStateDB:
             return cursor.fetchone()[0]
         except Exception as e:
             logging.error(f'Failed to get promoted user count: {e}')
+            raise
+
+    def save_pim_team_member(self, github_login: str, team_slug: str,
+                             entra_id: str, email: str, display_name: str):
+        """
+        Record that we added a user to a GitHub team via PIM.
+
+        :param github_login: GitHub username.
+        :param team_slug: Slug of the GitHub team.
+        :param entra_id: Entra ID user ID.
+        :param email: User's email address.
+        :param display_name: User's display name.
+        """
+        try:
+            self.conn.execute('''
+                INSERT OR REPLACE INTO pim_team_members
+                (github_login, team_slug, entra_id, email, display_name, added_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ''', (github_login, team_slug.lower(), entra_id, email, display_name))
+            self.conn.commit()
+            logging.debug(f'Saved PIM team member to DB: {github_login} -> {team_slug}')
+        except Exception as e:
+            logging.error(f'Failed to save PIM team member {github_login} -> {team_slug}: {e}')
+            raise
+
+    def get_pim_team_members(self, team_slug: Optional[str] = None) -> List[Dict[str, str]]:
+        """
+        Get the users we have added to GitHub teams via PIM.
+
+        :param team_slug: Optional team slug to filter by. All teams if omitted.
+        :return: List of dictionaries with membership details.
+        """
+        try:
+            query = ('SELECT github_login, team_slug, entra_id, email, display_name, added_at '
+                     'FROM pim_team_members')
+            params: tuple = ()
+            if team_slug is not None:
+                query += ' WHERE team_slug = ?'
+                params = (team_slug.lower(),)
+            cursor = self.conn.execute(query, params)
+            return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logging.error(f'Failed to get PIM team members: {e}')
+            raise
+
+    def remove_pim_team_member(self, github_login: str, team_slug: str):
+        """
+        Remove a user from the PIM team membership tracking.
+
+        :param github_login: GitHub username to remove.
+        :param team_slug: Slug of the GitHub team.
+        """
+        try:
+            self.conn.execute(
+                'DELETE FROM pim_team_members WHERE github_login = ? AND team_slug = ?',
+                (github_login, team_slug.lower())
+            )
+            self.conn.commit()
+            logging.debug(f'Removed PIM team member from DB: {github_login} -> {team_slug}')
+        except Exception as e:
+            logging.error(f'Failed to remove PIM team member {github_login} -> {team_slug}: {e}')
+            raise
+
+    def get_pim_managed_teams(self) -> List[str]:
+        """
+        Get the team slugs that currently have PIM-granted members tracked.
+
+        :return: List of team slugs.
+        """
+        try:
+            cursor = self.conn.execute('SELECT DISTINCT team_slug FROM pim_team_members')
+            return [row[0] for row in cursor.fetchall()]
+        except Exception as e:
+            logging.error(f'Failed to get PIM managed teams: {e}')
             raise
 
     def close(self):
