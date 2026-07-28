@@ -7,6 +7,14 @@ from sync import (parse_pim_teams, get_pim_group_names, sync_pim_teams,
                   load_pim_protected_team_members)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_clients():
+    """Never let a cached client leak between tests."""
+    sync_module.reset_clients()
+    yield
+    sync_module.reset_clients()
+
+
 class TestParsePimTeams:
     """Tests for PIM_TEAMS configuration parsing."""
 
@@ -184,6 +192,8 @@ def wire(monkeypatch, gh, aad):
     """Point sync_pim_teams at the fake GitHub / Entra ID clients."""
     monkeypatch.setattr(sync_module, 'GitHubOrgManager', lambda tm, org: gh)
     monkeypatch.setattr(sync_module, 'AzureADGroupMembers', lambda **kw: aad)
+    # Clients are cached for the process lifetime, so drop them to pick up the fakes
+    sync_module.reset_clients()
 
 
 def member(login, uid='e1', name=None):

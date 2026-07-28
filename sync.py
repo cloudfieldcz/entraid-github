@@ -34,6 +34,9 @@ class GitHubAppTokenManager:
     Tokens are valid for 1 hour, but we refresh 5 minutes before expiry.
     """
     TOKEN_REFRESH_MARGIN = 300  # Refresh 5 minutes before expiry
+    REQUEST_TIMEOUT = (10, 30)  # (connect, read) - never block the sync loop forever
+    MAX_FETCH_RETRIES = 3
+    BASE_SLEEP = 2  # seconds
 
     def __init__(self, app_id: str, installation_id: str, private_key: str):
         self.app_id = app_id
@@ -66,25 +69,44 @@ class GitHubAppTokenManager:
             'X-GitHub-Api-Version': '2022-11-28'
         }
 
-        response = requests.post(
-            f'https://api.github.com/app/installations/{self.installation_id}/access_tokens',
-            headers=headers
-        )
+        url = f'https://api.github.com/app/installations/{self.installation_id}/access_tokens'
+        last_error = None
 
-        if response.status_code == 201:
-            token_data = response.json()
-            # Parse expires_at (ISO format: 2024-01-01T12:00:00Z)
-            expires_at_str = token_data.get('expires_at', '')
-            if expires_at_str:
-                from datetime import datetime
-                expires_at = int(datetime.fromisoformat(expires_at_str.replace('Z', '+00:00')).timestamp())
-            else:
-                # Fallback: assume 1 hour from now
-                expires_at = now + 3600
-            logging.debug(f'GitHub App token obtained, expires at: {expires_at_str}')
-            return token_data['token'], expires_at
-        else:
-            raise Exception(f'Error getting GitHub App token: {response.status_code} - {response.text}')
+        for attempt in range(1, self.MAX_FETCH_RETRIES + 1):
+            try:
+                response = requests.post(url, headers=headers, timeout=self.REQUEST_TIMEOUT)
+            except requests.exceptions.RequestException as e:
+                # Network-level failure (DNS, connect timeout, reset) - retry
+                last_error = f'{type(e).__name__}: {e}'
+                logging.warning(f'Token request failed ({last_error}), '
+                                f'attempt {attempt}/{self.MAX_FETCH_RETRIES}')
+                if attempt < self.MAX_FETCH_RETRIES:
+                    time.sleep(self.BASE_SLEEP * (2 ** (attempt - 1)))
+                continue
+
+            if response.status_code == 201:
+                token_data = response.json()
+                # Parse expires_at (ISO format: 2024-01-01T12:00:00Z)
+                expires_at_str = token_data.get('expires_at', '')
+                if expires_at_str:
+                    from datetime import datetime
+                    expires_at = int(datetime.fromisoformat(expires_at_str.replace('Z', '+00:00')).timestamp())
+                else:
+                    # Fallback: assume 1 hour from now
+                    expires_at = now + 3600
+                logging.debug(f'GitHub App token obtained, expires at: {expires_at_str}')
+                return token_data['token'], expires_at
+
+            last_error = f'HTTP {response.status_code} - {response.text}'
+            # Only server-side errors are worth retrying; bad credentials are not
+            if not 500 <= response.status_code < 600:
+                break
+            logging.warning(f'Token request failed ({last_error}), '
+                            f'attempt {attempt}/{self.MAX_FETCH_RETRIES}')
+            if attempt < self.MAX_FETCH_RETRIES:
+                time.sleep(self.BASE_SLEEP * (2 ** (attempt - 1)))
+
+        raise Exception(f'Error getting GitHub App token: {last_error}')
 
     def get_token(self) -> str:
         """
@@ -93,9 +115,22 @@ class GitHubAppTokenManager:
         :return: Valid installation access token
         """
         now = int(time.time())
-        if self.token is None or now >= (self.token_expires_at - self.TOKEN_REFRESH_MARGIN):
-            logging.info('Refreshing GitHub App token...')
+        if self.token is not None and now < (self.token_expires_at - self.TOKEN_REFRESH_MARGIN):
+            return self.token
+
+        logging.info('Refreshing GitHub App token...')
+        try:
             self.token, self.token_expires_at = self._fetch_token()
+        except Exception as e:
+            # The refresh happens 5 minutes before expiry, so on a transient
+            # failure the current token is usually still valid - keep using it
+            # instead of failing the whole sync cycle.
+            if self.token is not None and now < self.token_expires_at:
+                remaining = self.token_expires_at - now
+                logging.warning(f'GitHub App token refresh failed ({e}) - '
+                                f'reusing current token, valid for another {remaining}s')
+                return self.token
+            raise
         return self.token
 
 class AzureADGroupMembers:
@@ -252,6 +287,7 @@ class GitHubOrgManager:
     BASE_SLEEP = 2  # seconds
     PAUSE_MUTATION = 0.5  # pause between write operations
     SAFETY_MARGIN = 5  # if remaining <= margin, wait for reset
+    REQUEST_TIMEOUT = (10, 30)  # (connect, read) - never block the sync loop forever
 
     def __init__(self, token_manager: GitHubAppTokenManager, org_name: str):
         """
@@ -295,9 +331,22 @@ class GitHubOrgManager:
         :param kwargs: Additional arguments for requests
         :return: Response object
         """
+        kwargs.setdefault('timeout', self.REQUEST_TIMEOUT)
+        response = None
+        last_exception = None
+
         for attempt in range(1, self.MAX_RETRIES + 1):
-            # Get fresh headers (with potentially refreshed token) for each attempt
-            response = getattr(requests, method)(url, headers=self._get_headers(), **kwargs)
+            try:
+                # Get fresh headers (with potentially refreshed token) for each attempt.
+                # This can also fail at the network level while fetching a token.
+                response = getattr(requests, method)(url, headers=self._get_headers(), **kwargs)
+            except requests.exceptions.RequestException as e:
+                last_exception = e
+                backoff = self.BASE_SLEEP * (2 ** (attempt - 1))
+                logging.warning(f'Network error ({type(e).__name__}: {e}), backoff {backoff}s, '
+                                f'attempt {attempt}/{self.MAX_RETRIES}')
+                time.sleep(backoff)
+                continue
 
             # Check rate limit headers proactively
             self._handle_rate_limit(response)
@@ -350,6 +399,10 @@ class GitHubOrgManager:
 
             # Other errors - don't retry
             break
+
+        if response is None:
+            # Every attempt failed at the network level
+            raise last_exception
 
         return response
 
@@ -817,6 +870,61 @@ def get_pim_group_names() -> set[str]:
     return {n for n in names if n}
 
 
+# Long-lived API clients, reused across sync cycles. Rebuilding them every cycle
+# means a fresh GitHub installation token and a fresh Entra ID token every 30
+# seconds - wasteful, and every fetch is another chance to hit a network blip.
+# Reused, the GitHub token is fetched roughly once an hour (see
+# GitHubAppTokenManager.TOKEN_REFRESH_MARGIN).
+_token_manager = None
+_gh_manager = None
+_aad_client = None
+
+
+def get_token_manager() -> GitHubAppTokenManager:
+    """Get the process-wide GitHub App token manager, creating it on first use."""
+    global _token_manager
+    if _token_manager is None:
+        _token_manager = GitHubAppTokenManager(
+            app_id=os.getenv('GITHUB_APP_ID'),
+            installation_id=os.getenv('GITHUB_APP_INSTALLATION_ID'),
+            private_key=os.getenv('GITHUB_APP_PRIVATE_KEY')
+        )
+    return _token_manager
+
+
+def get_github_manager() -> GitHubOrgManager:
+    """Get the process-wide GitHub org manager, creating it on first use."""
+    global _gh_manager
+    if _gh_manager is None:
+        _gh_manager = GitHubOrgManager(get_token_manager(), os.getenv('GITHUB_ORG'))
+    return _gh_manager
+
+
+def get_aad_client() -> AzureADGroupMembers:
+    """
+    Get the process-wide Entra ID client, creating it on first use.
+
+    Safe to share: the continuous loop runs in a single asyncio event loop, and
+    the underlying credential caches its own access token.
+    """
+    global _aad_client
+    if _aad_client is None:
+        _aad_client = AzureADGroupMembers(
+            tenant_id=os.getenv('AZURE_TENANT_ID'),
+            client_id=os.getenv('AZURE_CLIENT_ID'),
+            client_secret=os.getenv('AZURE_CLIENT_SECRET'),
+        )
+    return _aad_client
+
+
+def reset_clients():
+    """Drop the cached clients so the next call rebuilds them (used by tests)."""
+    global _token_manager, _gh_manager, _aad_client
+    _token_manager = None
+    _gh_manager = None
+    _aad_client = None
+
+
 def load_pim_protected_team_members() -> dict[str, set[str]]:
     """
     Load PIM-granted team memberships so the full sync does not revoke them.
@@ -855,18 +963,9 @@ async def sync():
     
     error_log = []
     
-    # Create token manager for automatic token refresh
-    token_manager = GitHubAppTokenManager(
-        app_id=os.getenv('GITHUB_APP_ID'),
-        installation_id=os.getenv('GITHUB_APP_INSTALLATION_ID'),
-        private_key=os.getenv('GITHUB_APP_PRIVATE_KEY')
-    )
-    gh = GitHubOrgManager(token_manager, os.getenv('GITHUB_ORG'))
-    aad = AzureADGroupMembers(
-        tenant_id=os.getenv('AZURE_TENANT_ID'),
-        client_id=os.getenv('AZURE_CLIENT_ID'),
-        client_secret=os.getenv('AZURE_CLIENT_SECRET'),
-    )
+    # Shared clients - the installation token is reused across cycles
+    gh = get_github_manager()
+    aad = get_aad_client()
 
     gh_users = []
     try:
@@ -1042,7 +1141,11 @@ def send_email(errors):
         "body": body
     }
     logging.warning(f"Sending email with errors to {data['recipient']}")
-    response = requests.post(url, json=data)
+    try:
+        requests.post(url, json=data, timeout=10)
+    except Exception as e:
+        # A hanging alert endpoint must not stall the sync loop
+        logging.warning(f'Error sending error email: {e}')
 
 def notify_user(email: str, action: str, display_name: str, org_name: str):
     """
@@ -1170,18 +1273,9 @@ async def sync_pim_owners():
         return error_log
 
     try:
-        # Create token manager and clients
-        token_manager = GitHubAppTokenManager(
-            app_id=os.getenv('GITHUB_APP_ID'),
-            installation_id=os.getenv('GITHUB_APP_INSTALLATION_ID'),
-            private_key=os.getenv('GITHUB_APP_PRIVATE_KEY')
-        )
-        gh = GitHubOrgManager(token_manager, org_name)
-        aad = AzureADGroupMembers(
-            tenant_id=os.getenv('AZURE_TENANT_ID'),
-            client_id=os.getenv('AZURE_CLIENT_ID'),
-            client_secret=os.getenv('AZURE_CLIENT_SECRET'),
-        )
+        # Shared clients - the installation token is reused across cycles
+        gh = get_github_manager()
+        aad = get_aad_client()
 
         # 1. Get members of Entra ID PIM owners group
         pim_members = []
@@ -1351,17 +1445,9 @@ async def sync_pim_teams():
         return error_log
 
     try:
-        token_manager = GitHubAppTokenManager(
-            app_id=os.getenv('GITHUB_APP_ID'),
-            installation_id=os.getenv('GITHUB_APP_INSTALLATION_ID'),
-            private_key=os.getenv('GITHUB_APP_PRIVATE_KEY')
-        )
-        gh = GitHubOrgManager(token_manager, org_name)
-        aad = AzureADGroupMembers(
-            tenant_id=os.getenv('AZURE_TENANT_ID'),
-            client_id=os.getenv('AZURE_CLIENT_ID'),
-            client_secret=os.getenv('AZURE_CLIENT_SECRET'),
-        )
+        # Shared clients - the installation token is reused across cycles
+        gh = get_github_manager()
+        aad = get_aad_client()
 
         # Warn about teams still tracked in the DB but no longer configured -
         # their members are left untouched to avoid surprise revocations.
