@@ -10,7 +10,7 @@ from msgraph.generated.groups.groups_request_builder import GroupsRequestBuilder
 from dotenv import load_dotenv
 import logging
 from pim_db import PIMStateDB
-from retry import async_retry_transient
+from retry import async_retry_transient, retry_on_closed_transport
 
 # log format with timestamp 
 LOGLEVEL = os.environ.get('LOGLEVEL', 'INFO').upper()
@@ -133,6 +133,45 @@ class GitHubAppTokenManager:
             raise
         return self.token
 
+class NonClosingCredential:
+    """
+    Credential wrapper whose close() does nothing.
+
+    kiota's AzureIdentityAccessTokenProvider calls `await credential.close()`
+    after *every* token acquisition, which closes the credential's aiohttp
+    transport (azure-core sets session=None and refuses to reopen). msgraph-sdk
+    requests CAE-enabled tokens, which Entra issues with a 24-hour lifetime, so
+    everything keeps working from the token cache and the damage only surfaces
+    24 hours later, when the cached token expires and the credential tries a
+    real token request:
+
+      ClientSecretCredential.get_token failed: HTTP transport has already been
+      closed. You may check if you're calling a function outside of the
+      `async with` of your client creation, ...
+
+    From then on every sync cycle fails until the process is restarted. Keeping
+    the transport open lets the credential refresh its own token; the process
+    owns the credential for its whole lifetime, so nothing else needs to close
+    it.
+    """
+
+    def __init__(self, credential):
+        self._credential = credential
+
+    def get_token(self, *scopes, **kwargs):
+        return self._credential.get_token(*scopes, **kwargs)
+
+    def get_token_info(self, *scopes, **kwargs):
+        return self._credential.get_token_info(*scopes, **kwargs)
+
+    async def close(self):
+        """Intentionally a no-op - see the class docstring."""
+
+    async def close_credential(self):
+        """Really close the wrapped credential (shutdown only)."""
+        await self._credential.close()
+
+
 class AzureADGroupMembers:
     def __init__(self, tenant_id: str, client_id: str, client_secret: str):
         """
@@ -146,18 +185,26 @@ class AzureADGroupMembers:
         self.client_id = client_id
         self.client_secret = client_secret
         self.client = None
+        self.credential = None
 
     async def authenticate(self):
         """
         Authenticates the service principal and initializes the GraphServiceClient.
         """
-        credential = ClientSecretCredential(
+        self.credential = NonClosingCredential(ClientSecretCredential(
             tenant_id=self.tenant_id,
             client_id=self.client_id,
             client_secret=self.client_secret
-        )
-        self.client = GraphServiceClient(credential, scopes=['https://graph.microsoft.com/.default'])
+        ))
+        self.client = GraphServiceClient(self.credential, scopes=['https://graph.microsoft.com/.default'])
 
+    async def close(self):
+        """Release the Graph client so the next call authenticates from scratch."""
+        credential, self.credential, self.client = self.credential, None, None
+        if credential:
+            await credential.close_credential()
+
+    @retry_on_closed_transport
     @async_retry_transient
     async def list_group_members_by_id(self, group_id: str):
         """
@@ -206,6 +253,7 @@ class AzureADGroupMembers:
 
         return member_details
 
+    @retry_on_closed_transport
     @async_retry_transient
     async def get_group_members(self, group_name: str):
         """
@@ -237,6 +285,7 @@ class AzureADGroupMembers:
             logging.debug(f"No group found with the name '{group_name}'")
             return None
 
+    @retry_on_closed_transport
     @async_retry_transient
     async def list_groups(self, group_name_prefix:str):
         """
@@ -905,7 +954,8 @@ def get_aad_client() -> AzureADGroupMembers:
     Get the process-wide Entra ID client, creating it on first use.
 
     Safe to share: the continuous loop runs in a single asyncio event loop, and
-    the underlying credential caches its own access token.
+    the credential caches and refreshes its own access token (which needs
+    NonClosingCredential - see its docstring).
     """
     global _aad_client
     if _aad_client is None:
@@ -923,6 +973,12 @@ def reset_clients():
     _token_manager = None
     _gh_manager = None
     _aad_client = None
+
+
+async def close_aad_client():
+    """Close the shared Entra ID client on shutdown, releasing its HTTP session."""
+    if _aad_client:
+        await _aad_client.close()
 
 
 def load_pim_protected_team_members() -> dict[str, set[str]]:
@@ -1701,6 +1757,8 @@ async def main():
             send_email(err_log)
         else:
             logging.info('Sync completed successfully.')
+
+    await close_aad_client()
 
 if __name__ == '__main__':
     asyncio.run(main())
