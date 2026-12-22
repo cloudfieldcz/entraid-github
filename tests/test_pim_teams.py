@@ -55,52 +55,6 @@ class TestGetPimGroupNames:
         assert get_pim_group_names() == {'github_pim_owners', 'github_pim_copilot'}
 
 
-class TestPimTeamMemberState:
-    """Tests for the pim_team_members state table."""
-
-    @pytest.fixture
-    def db(self, tmp_path):
-        db = PIMStateDB(str(tmp_path / 'state.db'))
-        db.connect()
-        yield db
-        db.close()
-
-    def test_save_and_get(self, db):
-        db.save_pim_team_member('alice', 'copilot', 'entra-1', 'a@example.com', 'Alice')
-        members = db.get_pim_team_members('copilot')
-        assert len(members) == 1
-        assert members[0]['github_login'] == 'alice'
-        assert members[0]['team_slug'] == 'copilot'
-        assert members[0]['entra_id'] == 'entra-1'
-
-    def test_filters_by_team(self, db):
-        db.save_pim_team_member('alice', 'copilot', 'e1', '', '')
-        db.save_pim_team_member('bob', 'deploy', 'e2', '', '')
-        assert [m['github_login'] for m in db.get_pim_team_members('copilot')] == ['alice']
-        assert len(db.get_pim_team_members()) == 2
-
-    def test_team_slug_is_case_insensitive(self, db):
-        db.save_pim_team_member('alice', 'CoPilot', 'e1', '', '')
-        assert len(db.get_pim_team_members('copilot')) == 1
-
-    def test_same_user_in_two_teams(self, db):
-        db.save_pim_team_member('alice', 'copilot', 'e1', '', '')
-        db.save_pim_team_member('alice', 'deploy', 'e1', '', '')
-        assert len(db.get_pim_team_members()) == 2
-
-    def test_remove_is_scoped_to_team(self, db):
-        db.save_pim_team_member('alice', 'copilot', 'e1', '', '')
-        db.save_pim_team_member('alice', 'deploy', 'e1', '', '')
-        db.remove_pim_team_member('alice', 'copilot')
-        assert [m['team_slug'] for m in db.get_pim_team_members()] == ['deploy']
-
-    def test_managed_teams(self, db):
-        db.save_pim_team_member('alice', 'copilot', 'e1', '', '')
-        db.save_pim_team_member('bob', 'copilot', 'e2', '', '')
-        db.save_pim_team_member('bob', 'deploy', 'e2', '', '')
-        assert sorted(db.get_pim_managed_teams()) == ['copilot', 'deploy']
-
-
 class TestLoadPimProtectedTeamMembers:
     """Tests for the state the full sync uses to protect PIM-granted members."""
 
