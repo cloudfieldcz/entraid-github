@@ -99,7 +99,7 @@ For temporary **team** membership (e.g. ad-hoc access to the `copilot` team) see
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                           SYNC PROCESS                                      │
 │  ┌─────────────────────────────┐                                            │
-│  │  SQLite: promoted_owners    │  ← Tracks users WE promoted                │
+│  │  State DB: promoted_owners  │  ← Tracks users WE promoted                │
 │  ├─────────────────────────────┤                                            │
 │  │ user1_gh (promoted by us)   │                                            │
 │  │ user2_gh (promoted by us)   │                                            │
@@ -143,7 +143,7 @@ For temporary **team** membership (e.g. ad-hoc access to the `copilot` team) see
 ### Stateful Approach - Safety by Design
 
 Unlike traditional whitelisting, PIM sync uses a **stateful approach**:
-- We track which users **we promoted** in a local SQLite database
+- We track which users **we promoted** in the state database (see [State Storage](#state-storage))
 - We **only demote users that we promoted**
 - This provides implicit protection for:
   - Break-glass accounts (we never promoted them)
@@ -151,6 +151,33 @@ Unlike traditional whitelisting, PIM sync uses a **stateful approach**:
   - Manual owner assignments (we never promoted them)
 - No whitelist configuration needed
 - No risk of accidental mass demotion due to config errors
+
+### State Storage
+
+The operator chooses where the state lives:
+
+| `DATABASE_URL` | Backend |
+|----------------|---------|
+| unset or empty (default) | SQLite file at `PIM_STATE_FILE` |
+| `postgresql://user:password@host:5432/db?sslmode=require` | PostgreSQL |
+
+Switching the backend starts with an empty state: switch when no PIM elevation is active, otherwise
+a user promoted before the switch is not demoted automatically. The same applies to team memberships.
+
+The tables are created on connect. With PostgreSQL no data directory or volume is needed.
+Percent-encode special characters in the password (`@` is `%40`).
+
+If the database cannot be reached, nobody is promoted, demoted, added to a team or removed from one
+by the PIM syncs, and an alert is sent. With PostgreSQL the full sync then also removes no team
+member (organization membership is synced as usual). With SQLite the full sync logs the error and
+continues without PIM protection.
+
+To run the storage tests against PostgreSQL too, point `TEST_DATABASE_URL` at a throwaway database
+(its state tables are dropped):
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres:password@127.0.0.1:5432/test python -m pytest
+```
 
 ### Safety Mechanisms
 
@@ -176,7 +203,7 @@ python sync.py --mode pim-owners
 # Single run of PIM team membership sync
 python sync.py --mode pim-teams
 
-# Both PIM syncs in one process (recommended - single SQLite writer)
+# Both PIM syncs in one process (recommended - single state writer)
 python sync.py --mode pim
 
 # Continuous run with 30-second interval (default for deployment)
@@ -197,6 +224,8 @@ Add these environment variables to your `.env` file:
 # PIM Owner sync configuration
 PIM_OWNERS_GROUP=github_pim_owners              # Entra ID group for PIM owners
 PIM_STATE_FILE=/data/pim_state.db               # SQLite file for tracking promoted users
+# Set to use PostgreSQL instead of SQLite
+DATABASE_URL=
 PIM_NOTIFY_USERS=true                           # Send email to users on role change
 PIM_ALLOW_EMPTY_GROUP=false                     # Allow empty PIM group (will demote all promoted users)
 PIM_NEVER_DEMOTE=break-glass-admin,svc-account  # Comma-separated GitHub usernames to never demote
@@ -227,10 +256,10 @@ docker-compose down
 ```
 
 The `pim-sync` service runs `--mode pim`, i.e. both the owner sync and the team membership sync in
-a single process (one SQLite writer). It includes:
+a single process (one state writer). It includes:
 - Automatic restart on failure
 - Health check monitoring (alerts if sync hasn't run in 2 minutes)
-- Persistent volume for SQLite database
+- Persistent volume for the SQLite database (unused with `DATABASE_URL`)
 - Graceful shutdown handling (SIGTERM)
 
 ### IMPORTANT: postalCode Security
@@ -271,7 +300,7 @@ can be driven independently (`copilot`, `deploy`, …).
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                           SYNC PROCESS                                      │
 │  ┌──────────────────────────────────────┐                                   │
-│  │  SQLite: pim_team_members            │  ← Tracks memberships WE granted  │
+│  │  State DB: pim_team_members          │  ← Tracks memberships WE granted  │
 │  ├──────────────────────────────────────┤                                   │
 │  │ user1_gh  →  copilot                 │                                   │
 │  └──────────────────────────────────────┘                                   │
@@ -344,7 +373,7 @@ PIM_TEAMS=github_pim_copilot:copilot,github_pim_deploy:deploy
 Entries without both parts are ignored with a warning.
 
 The target team is created if it does not exist. Notifications reuse `PIM_NOTIFY_USERS` and
-`ALERT_EMAIL_URL`, and state is stored in the same `PIM_STATE_FILE` database as the owner sync.
+`ALERT_EMAIL_URL`, and state is stored in the same database as the owner sync (see [State Storage](#state-storage)).
 
 ### Copilot seats
 
@@ -357,7 +386,7 @@ follows the team automatically.
 - Script cannot manipulate with GitHub seats, so you need to have enough seats for all users
 - No support for GitHub Enterprise (only Free/Team plans)
 - User mapping relies on `postalCode` field (not ideal but works)
-- PIM sync requires SQLite database persistence (volume must be backed up)
+- PIM sync requires a persistent state database (SQLite volume or PostgreSQL), and it must be backed up
 
 ## Configuration
 

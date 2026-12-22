@@ -981,12 +981,14 @@ async def close_aad_client():
         await _aad_client.close()
 
 
-def load_pim_protected_team_members() -> dict[str, set[str]]:
+def load_pim_protected_team_members() -> dict[str, set[str]] | None:
     """
     Load PIM-granted team memberships so the full sync does not revoke them.
 
     Failure to read the state is non-fatal for the full sync, but it is logged
     loudly: without this data the full sync would strip PIM-granted access.
+    With PostgreSQL an outage is to be expected, so it returns None and the
+    full sync removes no team member.
 
     :return: Mapping of team slug (lowercase) to set of GitHub logins (lowercase).
     """
@@ -1002,6 +1004,9 @@ def load_pim_protected_team_members() -> dict[str, set[str]]:
         for row in db.get_pim_team_members():
             protected.setdefault(row['team_slug'].lower(), set()).add(row['github_login'].lower())
     except Exception as e:
+        if db and db.database_url:
+            logging.error(f'Could not read PIM team state from {db.description}: {e}')
+            return None
         logging.error(f'Could not read PIM team state from {db_path}: {e} - '
                       'PIM-granted team members may be removed by this sync')
     finally:
@@ -1101,6 +1106,8 @@ async def sync():
 
     # Team members granted through PIM must survive the full sync
     pim_protected = load_pim_protected_team_members()
+    if pim_protected is None:
+        error_log.append('PIM team state unavailable - no team members were removed')
     if pim_protected:
         logging.info('PIM-protected team members: %s', {k: sorted(v) for k, v in pim_protected.items()})
 
@@ -1132,8 +1139,8 @@ async def sync():
                 except Exception as e:
                     error_log.append(f'Error adding user {user} to GH team {gh_team_slug}: {e}')
             # users to remove (PIM-granted members are owned by the PIM teams sync)
-            protected_members = pim_protected.get(gh_team_slug.lower(), set())
-            users_to_remove = [
+            protected_members = (pim_protected or {}).get(gh_team_slug.lower(), set())
+            users_to_remove = [] if pim_protected is None else [
                 user for user in gh_team_members
                 if user not in aad_gh_group_members and user.lower() not in protected_members
             ]
@@ -1379,6 +1386,9 @@ async def sync_pim_owners():
                     logging.warning(f'User {login} is in PIM group but not in GitHub org - skipping')
                     continue
 
+                # Do not grant what we could not record
+                db.ping()
+
                 # Promote to owner
                 gh.set_member_role(login, role='admin')
 
@@ -1576,15 +1586,21 @@ async def sync_pim_teams():
                                             'GitHub org - skipping')
                             continue
 
+                        db.ping()
                         gh.add_user_to_team(team_slug, login)
+                        try:
+                            db.save_pim_team_member(
+                                github_login=login,
+                                team_slug=team_slug,
+                                entra_id=member['id'],
+                                email=member.get('email', ''),
+                                display_name=member.get('display_name', '')
+                            )
+                        except Exception:
+                            # An untracked member looks permanent and is never removed
+                            gh.remove_user_from_team(team_slug, login)
+                            raise
                         gh_team_members_lower.add(login.lower())
-                        db.save_pim_team_member(
-                            github_login=login,
-                            team_slug=team_slug,
-                            entra_id=member['id'],
-                            email=member.get('email', ''),
-                            display_name=member.get('display_name', '')
-                        )
                         total_added += 1
                         logging.info(f'AUDIT: action=team_added user={login} team={team_slug} '
                                      f'entra_id={member["id"]} trigger=pim_teams_sync')

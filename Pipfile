@@ -13,6 +13,7 @@ PyJWT = "*"
 cryptography = "*"
 tenacity = "*"
 httpcore = {extras = ["asyncio"], version = "*"}
+psycopg = {extras = ["binary"], version = "*"}
 
 [dev-packages]
 pytest = "*"
